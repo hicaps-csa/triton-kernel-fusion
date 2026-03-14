@@ -1,0 +1,128 @@
+@inproceedings{triton2019,
+author = {Tillet, Philippe and Kung, H. T. and Cox, David},
+title = {Triton: an intermediate language and compiler for tiled neural network computations},
+year = {2019},
+isbn = {9781450367196},
+publisher = {Association for Computing Machinery},
+address = {New York, NY, USA},
+url = {https://doi.org/10.1145/3315508.3329973},
+doi = {10.1145/3315508.3329973},
+abstract = {The validation and deployment of novel research ideas in the field of Deep Learning is often limited by the availability of efficient compute kernels for certain basic primitives. In particular, operations that cannot leverage existing vendor libraries (e.g., cuBLAS, cuDNN) are at risk of facing poor device utilization unless custom implementations are written by experts – usually at the expense of portability. For this reason, the development of new programming abstractions for specifying custom Deep Learning workloads at a minimal performance cost has become crucial. We present Triton, a language and compiler centered around the concept of tile, i.e., statically shaped multi-dimensional sub-arrays. Our approach revolves around (1) a C-based language and an LLVM-based intermediate representation (IR) for expressing tensor programs in terms of operations on parametric tile variables and (2) a set of novel tile-level optimization passes for compiling these programs into efficient GPU code. We demonstrate how Triton can be used to build portable implementations of matrix multiplication and convolution kernels on par with hand-tuned vendor libraries (cuBLAS / cuDNN), or for efficiently implementing recent research ideas such as shift convolutions.},
+booktitle = {Proceedings of the 3rd ACM SIGPLAN International Workshop on Machine Learning and Programming Languages},
+pages = {10–19},
+numpages = {10},
+keywords = {neural networks, compiler, GPU},
+location = {Phoenix, AZ, USA},
+series = {MAPL 2019}
+}
+
+
+@inbook{blockdepend2025,
+author = {Di, Zhanyuan and Wang, Leping and Shao, En and Ma, Zhaojia and Ren, Ziyi and Hua, Feng and Ma, Lixian and Zhao, Jie and Tan, Guangming and Sun, Ninghui},
+title = {Optimizing Deep Learning Inference Efficiency through Block Dependency Analysis},
+year = {2025},
+isbn = {9798400710797},
+publisher = {Association for Computing Machinery},
+address = {New York, NY, USA},
+url = {https://doi.org/10.1145/3676641.3716264},
+abstract = {Inter-operator optimization in deep neural networks (DNNs) relies on accurate data dependency analysis. Traditional machine learning compilers (MLCs) perform static data dependency analysis at the element and operator levels, leading to two key limitations: complex dependencies that hinder efficient inter-operator optimizations, and overlooked parallelizable computations that underutilize GPU resources. We introduce BlockDepend, a novel MLC framework that addresses these issues through block-level dependency analysis. By examining the lower-level phases of compilation, BlockDepend extracts crucial block-level dependency information, simplifying complex relationships between operators and uncovering hidden parallelization opportunities. This allows for targeted optimization strategies that enhance memory access efficiency and improve GPU utilization. Our experiments demonstrate BlockDepend's effectiveness, achieving speedups of 1.71\texttimes{} and 2.88\texttimes{} compared to NVIDIA TensorRT and AMD MIGraphX, respectively, across various workloads.},
+booktitle = {Proceedings of the 30th ACM International Conference on Architectural Support for Programming Languages and Operating Systems, Volume 2},
+pages = {719–733},
+numpages = {15}
+}
+
+
+@misc{tvm2018,
+      title={TVM: An Automated End-to-End Optimizing Compiler for Deep Learning}, 
+      author={Tianqi Chen and Thierry Moreau and Ziheng Jiang and Lianmin Zheng and Eddie Yan and Meghan Cowan and Haichen Shen and Leyuan Wang and Yuwei Hu and Luis Ceze and Carlos Guestrin and Arvind Krishnamurthy},
+      year={2018},
+      eprint={1802.04799},
+      archivePrefix={arXiv},
+      primaryClass={cs.LG},
+      url={https://arxiv.org/abs/1802.04799}, 
+}
+
+@article{bondhugula2008pluto,
+author = {Bondhugula, Uday and Hartono, Albert and Ramanujam, J. and Sadayappan, P.},
+title = {A practical automatic polyhedral parallelizer and locality optimizer},
+year = {2008},
+issue_date = {June 2008},
+publisher = {Association for Computing Machinery},
+address = {New York, NY, USA},
+volume = {43},
+number = {6},
+issn = {0362-1340},
+url = {https://doi.org/10.1145/1379022.1375595},
+doi = {10.1145/1379022.1375595},
+abstract = {We present the design and implementation of an automatic polyhedral source-to-source transformation framework that can optimize regular programs (sequences of possibly imperfectly nested loops) for parallelism and locality simultaneously. Through this work, we show the practicality of analytical model-driven automatic transformation in the polyhedral model -- far beyond what is possible by current production compilers. Unlike previous works, our approach is an end-to-end fully automatic one driven by an integer linear optimization framework that takes an explicit view of finding good ways of tiling for parallelism and locality using affine transformations. The framework has been implemented into a tool to automatically generate OpenMP parallel code from C program sections. Experimental results from the tool show very high speedups for local and parallel execution on multi-cores over state-of-the-art compiler frameworks from the research community as well as the best native production compilers. The system also enables the easy use of powerful empirical/iterative optimization for general arbitrarily nested loop sequences.},
+journal = {SIGPLAN Not.},
+month = jun,
+pages = {101–113},
+numpages = {13},
+keywords = {affine transformations, automatic parallelization, locality optimization, loop transformations, polyhedral model, tiling}
+}
+
+@inproceedings{10.1145/1375581.1375595,
+author = {Bondhugula, Uday and Hartono, Albert and Ramanujam, J. and Sadayappan, P.},
+title = {A practical automatic polyhedral parallelizer and locality optimizer},
+year = {2008},
+isbn = {9781595938602},
+publisher = {Association for Computing Machinery},
+address = {New York, NY, USA},
+url = {https://doi.org/10.1145/1375581.1375595},
+doi = {10.1145/1375581.1375595},
+abstract = {We present the design and implementation of an automatic polyhedral source-to-source transformation framework that can optimize regular programs (sequences of possibly imperfectly nested loops) for parallelism and locality simultaneously. Through this work, we show the practicality of analytical model-driven automatic transformation in the polyhedral model -- far beyond what is possible by current production compilers. Unlike previous works, our approach is an end-to-end fully automatic one driven by an integer linear optimization framework that takes an explicit view of finding good ways of tiling for parallelism and locality using affine transformations. The framework has been implemented into a tool to automatically generate OpenMP parallel code from C program sections. Experimental results from the tool show very high speedups for local and parallel execution on multi-cores over state-of-the-art compiler frameworks from the research community as well as the best native production compilers. The system also enables the easy use of powerful empirical/iterative optimization for general arbitrarily nested loop sequences.},
+booktitle = {Proceedings of the 29th ACM SIGPLAN Conference on Programming Language Design and Implementation},
+pages = {101–113},
+numpages = {13},
+keywords = {affine transformations, automatic parallelization, locality optimization, loop transformations, polyhedral model, tiling},
+location = {Tucson, AZ, USA},
+series = {PLDI '08}
+}
+
+@article{Verdoolaege2013-tk,
+  added-at = {2015-04-11T18:41:09.000+0200},
+  address = {New York, NY, USA},
+  author = {Verdoolaege, Sven and Carlos Juega, Juan and Cohen, Albert and Ignacio G\'{o}mez, Jos\'{e} and Tenllado, Christian and Catthoor, Francky},
+  biburl = {https://www.bibsonomy.org/bibtex/20cd85a3d53d981844245b125adaf60fb/christophv},
+  interhash = {85f67d35ca3b0d77127d7f539728b917},
+  intrahash = {0cd85a3d53d981844245b125adaf60fb},
+  journal = {ACM Trans. Archit. Code Optim.},
+  keywords = {All C-to-CUDA CUDA Expose GPU PPCG Par4All Polyhedral_model To_Read code_generation compilers loop_transformations},
+  month = jan,
+  number = 4,
+  pages = {54:1--54:23},
+  publisher = {ACM},
+  timestamp = {2016-01-04T14:22:08.000+0100},
+  title = {Polyhedral Parallel Code Generation for {CUDA}},
+  volume = 9,
+  year = 2013
+}
+
+
+@inproceedings{Kennedy1993MaximizingLP,
+  title={Maximizing Loop Parallelism and Improving Data Locality via Loop Fusion and Distribution},
+  author={Ken Kennedy and Kathryn S. McKinley},
+  booktitle={International Workshop on Languages and Compilers for Parallel Computing},
+  year={1993},
+  url={https://api.semanticscholar.org/CorpusID:14812481}
+}
+
+
+@inproceedings{10.1145/3503222.3507723,
+author = {Zheng, Zhen and Yang, Xuanda and Zhao, Pengzhan and Long, Guoping and Zhu, Kai and Zhu, Feiwen and Zhao, Wenyi and Liu, Xiaoyong and Yang, Jun and Zhai, Jidong and Song, Shuaiwen Leon and Lin, Wei},
+title = {AStitch: enabling a new multi-dimensional optimization space for memory-intensive ML training and inference on modern SIMT architectures},
+year = {2022},
+isbn = {9781450392051},
+publisher = {Association for Computing Machinery},
+address = {New York, NY, USA},
+url = {https://doi.org/10.1145/3503222.3507723},
+doi = {10.1145/3503222.3507723},
+abstract = {This work reveals that memory-intensive computation is a rising performance-critical factor in recent machine learning models. Due to a unique set of new challenges, existing ML optimizing compilers cannot perform efficient fusion under complex two-level dependencies combined with just-in-time demand. They face the dilemma of either performing costly fusion due to heavy redundant computation, or skipping fusion which results in massive number of kernels. Furthermore, they often suffer from low parallelism due to the lack of support for real-world production workloads with irregular tensor shapes. To address these rising challenges, we propose AStitch, a machine learning optimizing compiler that opens a new multi-dimensional optimization space for memory-intensive ML computations. It systematically abstracts four operator-stitching schemes while considering multi-dimensional optimization objectives, tackles complex computation graph dependencies with novel hierarchical data reuse, and efficiently processes various tensor shapes via adaptive thread mapping. Finally, AStitch provides just-in-time support incorporating our proposed optimizations for both ML training and inference. Although AStitch serves as a stand-alone compiler engine that is portable to any version of TensorFlow, its basic ideas can be generally applied to other ML frameworks and optimization compilers. Experimental results show that AStitch can achieve an average of 1.84x speedup (up to 2.73x) over the state-of-the-art Google's XLA solution across five production workloads. We also deploy AStitch onto a production cluster for ML workloads with thousands of GPUs. The system has been in operation for more than 10 months and saves about 20,000 GPU hours for 70,000 tasks per week.},
+booktitle = {Proceedings of the 27th ACM International Conference on Architectural Support for Programming Languages and Operating Systems},
+pages = {359–373},
+numpages = {15},
+keywords = {Compiler Optimization, Fusion, Machine Learning, Memory-Intensive Computation},
+location = {Lausanne, Switzerland},
+series = {ASPLOS '22}
+}
