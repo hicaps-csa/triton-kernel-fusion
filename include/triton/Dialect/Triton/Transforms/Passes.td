@@ -79,4 +79,27 @@ def TritonLoopAwareCSE : Pass<"triton-loop-aware-cse", "mlir::ModuleOp"> {
   }];
 }
 
+def TritonKernelFusion : Pass<"triton-kernel-fusion", "mlir::ModuleOp"> {
+  let summary = "Static inter-kernel fusion via block-level dependency analysis";
+
+  let description = [{
+    This pass performs static inter-kernel fusion on a ModuleOp containing
+    multiple tt.func kernels. It extracts affine access descriptors from
+    tt.load / tt.store / tt.addptr chains, classifies block-level dependencies
+    between producer-consumer kernel pairs, and fuses legal one-to-one pairs
+    by cloning bodies and eliminating intermediate tensor materializations.
+
+    The pass is conservative: if any access is non-affine, grids mismatch,
+    atomics are present, or legality checks fail, fusion is skipped for that
+    kernel pair.
+
+    Gate this pass with the environment variable TRITON_ENABLE_KERNEL_FUSION=1.
+  }];
+
+  let dependentDialects = [
+    "mlir::triton::TritonDialect",
+    "mlir::arith::ArithDialect"
+  ];
+}
+
 #endif

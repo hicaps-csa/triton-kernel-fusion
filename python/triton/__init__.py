@@ -16,6 +16,8 @@ from .runtime import (
     OutOfResources,
     InterpreterError,
     MockTensor,
+    SuperJITFunction,
+    superjit,
 )
 from .runtime.jit import constexpr_function, jit
 from .runtime._async_compile import AsyncCompileMode, FutureKernel

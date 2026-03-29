@@ -371,6 +371,75 @@ def make_backend(target: GPUTarget) -> BaseBackend:
     return actives[0](target)
 
 
+def compile_fused(kernel_sources, target=None, options=None):
+    """Compile multiple kernel sources into a single fused module.
+
+    Each element of kernel_sources should be an ASTSource.
+    The kernels are lowered into a shared MLIR ModuleOp, and the
+    triton-kernel-fusion pass is run to fuse legal producer-consumer pairs.
+
+    This function bypasses caching (fused groups are always recompiled).
+
+    Args:
+        kernel_sources: list of ASTSource objects for the kernels to fuse.
+        target: GPUTarget (if None, uses current device target).
+        options: backend options dict.
+
+    Returns:
+        A CompiledKernel for the fused result (keyed to the first kernel).
+    """
+    from .._C.libtriton import ir
+    from .._C.libtriton import passes
+
+    if target is None:
+        target = driver.active.get_current_target()
+    assert isinstance(target, GPUTarget), "target must be of GPUTarget type"
+    backend = make_backend(target)
+    options = backend.parse_options(dict(options or dict()))
+
+    # Create a shared context and module.
+    context = ir.context()
+    ir.load_dialects(context)
+    backend.load_dialects(context)
+
+    codegen_fns = backend.get_codegen_implementation(options)
+    module_map = backend.get_module_map()
+
+    # Lower all kernels into the shared module.
+    shared_module = None
+    for src in kernel_sources:
+        from .code_generator import ast_to_ttir
+        shared_module = ast_to_ttir(
+            src.fn, src, context=context, options=options,
+            codegen_fns=codegen_fns, module_map=module_map,
+            module=shared_module,
+        )
+
+    if shared_module is None:
+        raise RuntimeError("No kernels provided for fusion")
+
+    # Run the kernel fusion pass before the standard TTIR pipeline.
+    pm = ir.pass_manager(shared_module.context)
+    pm.enable_debug()
+    passes.ttir.add_kernel_fusion(pm)
+    pm.run(shared_module, 'kernel_fusion')
+
+    # Now run the standard TTIR pipeline on the (possibly fused) module.
+    # We delegate to the backend's make_ttir and subsequent stages.
+    stages = dict()
+    backend.add_stages(stages, options, kernel_sources[0].language)
+
+    metadata = {
+        "target": target,
+        **options.__dict__,
+    }
+
+    module = shared_module
+    for ext, compile_ir in stages.items():
+        module = compile_ir(module, metadata)
+
+    return module
+
 class LazyDict:
 
     def __init__(self, data):

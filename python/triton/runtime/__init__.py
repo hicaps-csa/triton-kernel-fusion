@@ -19,5 +19,7 @@ __all__ = [
     "RedisRemoteCacheBackend",
     "reinterpret",
     "RemoteCacheBackend",
+    "SuperJITFunction",
+    "superjit"
     "TensorWrapper",
 ]

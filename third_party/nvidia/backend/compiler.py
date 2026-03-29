@@ -235,6 +235,12 @@ class CUDABackend(BaseBackend):
     def make_ttir(mod, metadata, opt, capability):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
+
+        # Run kernel fusion pass first, before any TTIR transforms, so that
+        # structured arithmetic and program_id ops are still intact.
+        # Gated by TRITON_ENABLE_KERNEL_FUSION=1 (checked inside the pass).
+        passes.ttir.add_kernel_fusion(pm)
+        
         passes.common.add_inliner(pm)
         if capability // 10 < 9:
             passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
