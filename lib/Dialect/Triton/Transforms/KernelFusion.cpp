@@ -34,7 +34,6 @@ namespace mlir::triton {
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
 #define LDBG(X) LLVM_DEBUG(DBGS() << X << "\n")
 
-
 // Affine Expression Representation
 namespace {
 
@@ -102,6 +101,15 @@ enum class DepKind {
   NonAffine   // Could not determine.
 };
 
+/// Extended dependency information carrying broadcast mapping details.
+struct DependencyInfo {
+  DepKind type = DepKind::NonAffine;
+  /// For Broadcast: consumer grid dims with zero coefficient for the tensor.
+  SmallVector<unsigned, 2> broadcastDims;
+  /// For Broadcast: consumer grid dims that map to producer grid dims.
+  /// mappedDims[i] is the consumer grid axis corresponding to producer axis i.
+  SmallVector<unsigned, 2> mappedDims;
+};
 
 // Affine Index Extraction
 /// Recursively walk the def-use chain of `val` and extract affine coefficients.
@@ -390,7 +398,6 @@ std::optional<AccessDescriptor> buildAccessDescriptor(Operation *op) {
   return desc;
 }
 
-
 // Dependency Classification
 /// Classify the dependency between a producer's store descriptor and a
 /// consumer's load descriptor.
@@ -398,12 +405,6 @@ DepKind classifyDependency(const AccessDescriptor &producer,
                            const AccessDescriptor &consumer) {
   if (!producer.isAffine() || !consumer.isAffine())
     return DepKind::NonAffine;
-
-  // Check that both access the same base pointer.
-  // We compare base values: they should both be block arguments pointing
-  // to the same function argument index, or the same Value.
-  // For cross-function analysis, we match by argument position (handled
-  // in the fusion logic that calls this).
 
   // Check stride coefficients.
   if (producer.strideCoeffs.size() != consumer.strideCoeffs.size())
@@ -431,6 +432,91 @@ DepKind classifyDependency(const AccessDescriptor &producer,
   return DepKind::ManyToMany;
 }
 
+/// Extended dependency classification that also detects Broadcast patterns.
+/// Returns a DependencyInfo with broadcast/mapped dims populated.
+DependencyInfo classifyDependencyEx(const AccessDescriptor &producer,
+                                    const AccessDescriptor &consumer) {
+  DependencyInfo info;
+
+  if (!producer.isAffine() || !consumer.isAffine()) {
+    info.type = DepKind::NonAffine;
+    return info;
+  }
+
+  // First try the simple classification.
+  if (producer.strideCoeffs.size() == consumer.strideCoeffs.size()) {
+    DepKind simple = classifyDependency(producer, consumer);
+    info.type = simple;
+    if (simple == DepKind::OneToOne) {
+      // For OneToOne, all dims are mapped 1:1.
+      for (unsigned i = 0; i < producer.strideCoeffs.size(); ++i)
+        info.mappedDims.push_back(i);
+    }
+    return info;
+  }
+
+  // Broadcast check: both have a single strideCoeffs entry (1D analysis),
+  // but the consumer's pidCoeffs uses different/more axes than the producer.
+  // Detect which consumer pid axes are "active" vs "zero" for this tensor.
+  if (producer.strideCoeffs.size() == 1 && consumer.strideCoeffs.size() == 1) {
+    const auto &pc = producer.strideCoeffs[0];
+    const auto &cc = consumer.strideCoeffs[0];
+
+    // Find which pid axes the consumer uses (non-zero coeff).
+    SmallVector<unsigned, 3> consumerActiveAxes;
+    SmallVector<unsigned, 3> consumerZeroAxes;
+    for (unsigned axis = 0; axis < 3; ++axis) {
+      if (cc.pidCoeffs[axis] != 0)
+        consumerActiveAxes.push_back(axis);
+      else if (pc.pidCoeffs[axis] == 0)
+        consumerZeroAxes.push_back(axis); // zero in both
+    }
+
+    // Find which pid axes the producer uses.
+    SmallVector<unsigned, 3> producerActiveAxes;
+    for (unsigned axis = 0; axis < 3; ++axis) {
+      if (pc.pidCoeffs[axis] != 0)
+        producerActiveAxes.push_back(axis);
+    }
+
+    // Broadcast: consumer has strictly more active axes, and the producer's
+    // active axes are a subset of the consumer's active axes.
+    // The "broadcast dims" are the consumer axes not used by the producer.
+    if (!producerActiveAxes.empty() &&
+        consumerActiveAxes.size() > producerActiveAxes.size()) {
+      bool producerSubset = true;
+      for (unsigned pAxis : producerActiveAxes) {
+        if (!llvm::is_contained(consumerActiveAxes, pAxis)) {
+          producerSubset = false;
+          break;
+        }
+      }
+      if (producerSubset) {
+        // Check that coefficients match on the mapped axes.
+        bool coeffsMatch = true;
+        for (unsigned pAxis : producerActiveAxes) {
+          if (pc.pidCoeffs[pAxis] != cc.pidCoeffs[pAxis]) {
+            coeffsMatch = false;
+            break;
+          }
+        }
+        if (coeffsMatch && pc.constant == cc.constant) {
+          info.type = DepKind::Broadcast;
+          info.mappedDims.assign(producerActiveAxes.begin(),
+                                 producerActiveAxes.end());
+          for (unsigned cAxis : consumerActiveAxes) {
+            if (!llvm::is_contained(producerActiveAxes, cAxis))
+              info.broadcastDims.push_back(cAxis);
+          }
+          return info;
+        }
+      }
+    }
+  }
+
+  info.type = DepKind::ManyToMany;
+  return info;
+}
 
 // Legality Checks
 /// Attribute name for tensor identity across kernel boundaries.
@@ -537,7 +623,6 @@ bool hasWAWConflict(const SmallVector<AccessDescriptor, 4> &descs1,
   }
   return false;
 }
-
 
 // Bipartite Data-Flow Graph
 /// A data node in the bipartite graph represents a tensor identified by its
@@ -653,7 +738,6 @@ BipartiteDAG buildBipartiteDAG(ModuleOp moduleOp) {
   return dag;
 }
 
-
 // Intermediate Tensor Detection (Alias-Based)
 /// Represents a matched producer-store / consumer-load pair on the same
 /// intermediate tensor, identified by alias ID.
@@ -663,9 +747,11 @@ struct IntermediateTensorMatch {
   unsigned consumerArgIdx; // Arg index in consumer function.
   AccessDescriptor producerStore;
   AccessDescriptor consumerLoad;
+  DependencyInfo depInfo; // Extended dependency info (OneToOne or Broadcast).
 };
 
 /// Find intermediate tensors between two computation nodes using alias IDs.
+/// Accepts both OneToOne and Broadcast dependencies.
 SmallVector<IntermediateTensorMatch, 2>
 findIntermediateTensors(const ComputationNode &prodNode,
                         const ComputationNode &consNode) {
@@ -694,22 +780,26 @@ findIntermediateTensors(const ComputationNode &prodNode,
         continue;
 
       if (consAliasIt->second == aliasId) {
-        auto dep = classifyDependency(store, load);
-        if (dep == DepKind::OneToOne) {
+        auto depInfo = classifyDependencyEx(store, load);
+        if (depInfo.type == DepKind::OneToOne ||
+            depInfo.type == DepKind::Broadcast) {
           IntermediateTensorMatch m;
           m.aliasId = aliasId;
           m.producerArgIdx = prodArgIt->second;
           m.consumerArgIdx = consArgIt->second;
           m.producerStore = store;
           m.consumerLoad = load;
+          m.depInfo = depInfo;
           matches.push_back(m);
           LDBG("  Found intermediate tensor alias="
                << aliasId << " (prod arg " << prodArgIt->second << ", cons arg "
-               << consArgIt->second << ") with OneToOne dependency");
+               << consArgIt->second << ") with "
+               << (depInfo.type == DepKind::OneToOne ? "OneToOne" : "Broadcast")
+               << " dependency");
         } else {
-          LDBG("  Intermediate tensor alias=" << aliasId
-                                              << " has non-OneToOne dep: "
-                                              << static_cast<int>(dep));
+          LDBG("  Intermediate tensor alias="
+               << aliasId
+               << " has non-fusible dep: " << static_cast<int>(depInfo.type));
         }
       }
     }
@@ -717,7 +807,6 @@ findIntermediateTensors(const ComputationNode &prodNode,
 
   return matches;
 }
-
 
 // Fusion Transform (Alias-Based)
 /// Fuse two kernel functions into one. Arguments are deduplicated by alias ID.
@@ -822,6 +911,40 @@ fuseKernels(const ComputationNode &prodNode, const ComputationNode &consNode,
   for (unsigned i = 0; i < prodEntry.getNumArguments(); ++i)
     prodMapping.map(prodEntry.getArgument(i), entryBlock->getArgument(i));
 
+  // Determine if any match is a broadcast fusion (for PID remapping).
+  bool hasBroadcast = false;
+  DenseMap<unsigned, DependencyInfo> aliasToDep; // alias → dep info
+  for (const auto &m : matches) {
+    aliasToDep[m.aliasId] = m.depInfo;
+    if (m.depInfo.type == DepKind::Broadcast)
+      hasBroadcast = true;
+  }
+
+  // Build a PID axis remapping for broadcast fusion.
+  // For broadcast: producer's axis j maps to consumer's mappedDims[j].
+  // We use the first broadcast match to determine the mapping.
+  DenseMap<unsigned, unsigned> pidAxisRemap; // producer axis → fused axis
+  if (hasBroadcast) {
+    for (const auto &m : matches) {
+      if (m.depInfo.type == DepKind::Broadcast) {
+        // The mapped dims tell us which consumer axes correspond to
+        // which producer axes. For a 1D producer → 2D consumer case,
+        // producer axis 0 maps to consumer axis mappedDims[0].
+        // We find producer's active axes and map them.
+        const auto &pc = m.producerStore.strideCoeffs[0];
+        unsigned prodAxisIdx = 0;
+        for (unsigned axis = 0; axis < 3; ++axis) {
+          if (pc.pidCoeffs[axis] != 0) {
+            if (prodAxisIdx < m.depInfo.mappedDims.size())
+              pidAxisRemap[axis] = m.depInfo.mappedDims[prodAxisIdx];
+            ++prodAxisIdx;
+          }
+        }
+        break; // Use first broadcast match for PID remapping.
+      }
+    }
+  }
+
   DenseMap<unsigned, Value> intermediateValues; // alias ID → stored SSA value
 
   for (auto &op : prodEntry.without_terminator()) {
@@ -839,8 +962,22 @@ fuseKernels(const ComputationNode &prodNode, const ComputationNode &consNode,
         }
       }
     }
-    if (!isIntermediateStore)
-      builder.clone(op, prodMapping);
+    if (!isIntermediateStore) {
+      Operation *cloned = builder.clone(op, prodMapping);
+      // PID remapping for broadcast fusion: rewrite get_program_id axes.
+      if (hasBroadcast) {
+        if (auto pidOp = dyn_cast<triton::GetProgramIdOp>(cloned)) {
+          unsigned origAxis = pidOp.getAxisAsInt();
+          auto remapIt = pidAxisRemap.find(origAxis);
+          if (remapIt != pidAxisRemap.end() && remapIt->second != origAxis) {
+            auto newPidOp = triton::GetProgramIdOp::create(
+                builder, pidOp.getLoc(), remapIt->second);
+            pidOp.replaceAllUsesWith(newPidOp.getResult());
+            pidOp.erase();
+          }
+        }
+      }
+    }
   }
 
   // --- Clone consumer body ---
@@ -860,10 +997,61 @@ fuseKernels(const ComputationNode &prodNode, const ComputationNode &consNode,
         if (base == consEntry.getArgument(m.consumerArgIdx)) {
           auto it = intermediateValues.find(m.aliasId);
           if (it != intermediateValues.end()) {
-            consMapping.map(loadOp.getResult(), it->second);
+            Value producerSSA = it->second;
+            auto producerType =
+                dyn_cast<RankedTensorType>(producerSSA.getType());
+            auto consumerType = dyn_cast<RankedTensorType>(loadOp.getType());
+
+            if (producerType && consumerType && producerType != consumerType &&
+                m.depInfo.type == DepKind::Broadcast) {
+              // Broadcast: insert expand_dims + broadcast to match shapes.
+              Value current = producerSSA;
+              auto consumerShape = consumerType.getShape();
+              auto elemType = producerType.getElementType();
+              auto producerRank = producerType.getRank();
+
+              // Insert expand_dims for each broadcast dimension.
+              // The broadcast dims are indices in the consumer's shape
+              // where the producer does not contribute.
+              // We need to expand producer from rank R to rank
+              // R+|broadcastDims|.
+              SmallVector<int64_t, 4> expandedShape(
+                  producerType.getShape().begin(),
+                  producerType.getShape().end());
+
+              // Sort broadcast dims and insert size-1 dimensions.
+              SmallVector<unsigned, 2> sortedBroadcastDims(
+                  m.depInfo.broadcastDims.begin(),
+                  m.depInfo.broadcastDims.end());
+              llvm::sort(sortedBroadcastDims);
+
+              for (unsigned i = 0; i < sortedBroadcastDims.size(); ++i) {
+                unsigned insertAt = sortedBroadcastDims[i];
+                // Clamp insertAt to current shape size.
+                if (insertAt > expandedShape.size())
+                  insertAt = expandedShape.size();
+                expandedShape.insert(expandedShape.begin() + insertAt, 1);
+                auto expandedType =
+                    RankedTensorType::get(expandedShape, elemType);
+                current = triton::ExpandDimsOp::create(
+                    builder, loadOp.getLoc(), expandedType, current, insertAt);
+              }
+
+              // Broadcast to the full consumer shape.
+              if (current.getType() != consumerType) {
+                current = triton::BroadcastOp::create(builder, loadOp.getLoc(),
+                                                      consumerType, current);
+              }
+              consMapping.map(loadOp.getResult(), current);
+            } else {
+              // OneToOne: direct SSA forwarding.
+              consMapping.map(loadOp.getResult(), producerSSA);
+            }
             isIntermediateLoad = true;
             LDBG("Replacing intermediate load at alias "
-                 << m.aliasId << " with forwarded SSA value");
+                 << m.aliasId << " with forwarded SSA value"
+                 << (m.depInfo.type == DepKind::Broadcast ? " (broadcast)"
+                                                          : ""));
             break;
           }
         }
@@ -883,10 +1071,338 @@ fuseKernels(const ComputationNode &prodNode, const ComputationNode &consNode,
   return fusedFunc;
 }
 
+// Cost Model
+/// Simple fusion profitability estimator based on memory savings and
+/// register pressure heuristic.
+struct FusionCost {
+  int64_t memBytesSaved = 0;
+  int64_t estRegsFused = 0;
+  int64_t estRegsUnfused = 0;
+  bool profitable = true;
+};
+
+/// Count arithmetic, load, and store operations as a rough register proxy.
+static int64_t countOpsHeuristic(triton::FuncOp func) {
+  int64_t count = 0;
+  func.walk([&](Operation *op) {
+    if (isa<arith::AddIOp, arith::MulIOp, arith::SubIOp, arith::AddFOp,
+            arith::MulFOp, arith::SubFOp, arith::DivFOp, arith::CmpIOp,
+            arith::CmpFOp, arith::SelectOp, arith::MaximumFOp,
+            arith::MinimumFOp>(op) ||
+        isa<triton::LoadOp, triton::StoreOp>(op))
+      ++count;
+  });
+  return count;
+}
+
+/// Estimate element size in bytes for a type.
+static int64_t getElementSizeBytes(Type ty) {
+  if (auto floatTy = dyn_cast<FloatType>(ty))
+    return floatTy.getWidth() / 8;
+  if (auto intTy = dyn_cast<IntegerType>(ty))
+    return (intTy.getWidth() + 7) / 8;
+  return 4; // default
+}
+
+FusionCost
+estimateFusionCost(triton::FuncOp producer, triton::FuncOp consumer,
+                   const SmallVector<IntermediateTensorMatch, 2> &intermediates,
+                   int maxRegsPerThread = 255) {
+  FusionCost cost;
+
+  // Memory savings: for each intermediate, we save one store + one load.
+  for (const auto &m : intermediates) {
+    int64_t tileElems = 1;
+    for (auto s : m.producerStore.tileShape)
+      tileElems *= s;
+    Type elemType;
+    if (auto tensorTy =
+            dyn_cast<RankedTensorType>(m.producerStore.storedValue.getType()))
+      elemType = tensorTy.getElementType();
+    else
+      elemType = m.producerStore.storedValue.getType();
+    int64_t elemBytes = getElementSizeBytes(elemType);
+    cost.memBytesSaved += tileElems * elemBytes * 2; // store + load
+  }
+
+  // Register pressure heuristic.
+  int64_t regsP = countOpsHeuristic(producer);
+  int64_t regsC = countOpsHeuristic(consumer);
+  cost.estRegsUnfused = std::max(regsP, regsC);
+  cost.estRegsFused =
+      regsP + regsC - static_cast<int64_t>(intermediates.size()) * 2;
+
+  // Profitability: must save memory, and fused regs must not explode.
+  cost.profitable = cost.memBytesSaved > 0 &&
+                    cost.estRegsFused <= maxRegsPerThread &&
+                    cost.estRegsFused <= 3 * cost.estRegsUnfused;
+
+  return cost;
+}
+
+// Horizontal Fusion
+/// Check if there is a data-flow path from one computation node to another
+/// through the DAG (BFS through output tensors → consumers).
+bool hasPath(const BipartiteDAG &dag, unsigned fromIdx, unsigned toIdx) {
+  DenseSet<unsigned> visited;
+  SmallVector<unsigned, 4> worklist;
+  worklist.push_back(fromIdx);
+  visited.insert(fromIdx);
+
+  while (!worklist.empty()) {
+    unsigned curr = worklist.pop_back_val();
+    const auto &cn = dag.compNodes[curr];
+    // Walk all stores to find output data nodes.
+    for (const auto &desc : cn.descriptors) {
+      if (desc.opType != AccessOpType::Store)
+        continue;
+      auto argIt = cn.baseToArgIdx.find(desc.base);
+      if (argIt == cn.baseToArgIdx.end())
+        continue;
+      auto aliasIt = cn.argToAlias.find(argIt->second);
+      if (aliasIt == cn.argToAlias.end())
+        continue;
+      unsigned aliasId = aliasIt->second;
+
+      auto dataIt = dag.dataNodes.find(aliasId);
+      if (dataIt == dag.dataNodes.end())
+        continue;
+      for (unsigned consumerIdx : dataIt->second.consumerKernels) {
+        if (dag.compNodes[consumerIdx].erased)
+          continue;
+        if (consumerIdx == toIdx)
+          return true;
+        if (visited.insert(consumerIdx).second)
+          worklist.push_back(consumerIdx);
+      }
+    }
+  }
+  return false;
+}
+
+/// Horizontal fusion candidate: two independent kernels sharing an input.
+struct HorizontalCandidate {
+  unsigned kernel1Idx;
+  unsigned kernel2Idx;
+  SmallVector<unsigned, 1> sharedInputAliases;
+};
+
+/// Find pairs of independent computation nodes that share at least one
+/// input data node with identical access descriptors.
+SmallVector<HorizontalCandidate, 2>
+findHorizontalCandidates(const BipartiteDAG &dag) {
+  SmallVector<HorizontalCandidate, 2> result;
+
+  for (const auto &[aliasId, dataNode] : dag.dataNodes) {
+    // Need at least 2 non-erased consumers.
+    SmallVector<unsigned, 4> activeConsumers;
+    for (unsigned idx : dataNode.consumerKernels) {
+      if (!dag.compNodes[idx].erased)
+        activeConsumers.push_back(idx);
+    }
+    if (activeConsumers.size() < 2)
+      continue;
+
+    for (size_t i = 0; i < activeConsumers.size(); ++i) {
+      for (size_t j = i + 1; j < activeConsumers.size(); ++j) {
+        unsigned c1 = activeConsumers[i];
+        unsigned c2 = activeConsumers[j];
+
+        // Independence check: no path in either direction.
+        if (hasPath(dag, c1, c2) || hasPath(dag, c2, c1))
+          continue;
+
+        // Find load descriptors for the shared alias in both kernels.
+        const AccessDescriptor *desc1 = nullptr;
+        const AccessDescriptor *desc2 = nullptr;
+        for (const auto &d : dag.compNodes[c1].descriptors) {
+          if (d.opType != AccessOpType::Load)
+            continue;
+          auto argIt = dag.compNodes[c1].baseToArgIdx.find(d.base);
+          if (argIt == dag.compNodes[c1].baseToArgIdx.end())
+            continue;
+          auto alIt = dag.compNodes[c1].argToAlias.find(argIt->second);
+          if (alIt != dag.compNodes[c1].argToAlias.end() &&
+              alIt->second == aliasId) {
+            desc1 = &d;
+            break;
+          }
+        }
+        for (const auto &d : dag.compNodes[c2].descriptors) {
+          if (d.opType != AccessOpType::Load)
+            continue;
+          auto argIt = dag.compNodes[c2].baseToArgIdx.find(d.base);
+          if (argIt == dag.compNodes[c2].baseToArgIdx.end())
+            continue;
+          auto alIt = dag.compNodes[c2].argToAlias.find(argIt->second);
+          if (alIt != dag.compNodes[c2].argToAlias.end() &&
+              alIt->second == aliasId) {
+            desc2 = &d;
+            break;
+          }
+        }
+
+        if (!desc1 || !desc2)
+          continue;
+
+        // Identical access descriptors for the shared input.
+        if (desc1->strideCoeffs != desc2->strideCoeffs)
+          continue;
+        if (desc1->tileShape != desc2->tileShape)
+          continue;
+
+        result.push_back({c1, c2, {aliasId}});
+      }
+    }
+  }
+  return result;
+}
+
+/// Fuse two independent kernels horizontally. Both kernels' stores are kept.
+/// Shared input loads are deduplicated: kernel2's load is replaced with
+/// kernel1's already-loaded value.
+/// Returns the fused function, or nullptr on failure.
+triton::FuncOp fuseHorizontal(const ComputationNode &node1,
+                              const ComputationNode &node2,
+                              const SmallVector<unsigned, 1> &sharedAliases,
+                              ModuleOp moduleOp) {
+  triton::FuncOp fn1 = node1.func;
+  triton::FuncOp fn2 = node2.func;
+  MLIRContext *ctx = moduleOp.getContext();
+  OpBuilder builder(ctx);
+
+  auto fn1ArgTypes = fn1.getArgumentTypes();
+  auto fn2ArgTypes = fn2.getArgumentTypes();
+
+  // Argument deduplication by alias (same logic as vertical fusion).
+  SmallVector<Type, 16> fusedArgTypes(fn1ArgTypes.begin(), fn1ArgTypes.end());
+  DenseMap<unsigned, unsigned> aliasTofusedIdx;
+  for (unsigned i = 0; i < fn1.getNumArguments(); ++i) {
+    if (auto alias = getArgAlias(fn1, i))
+      aliasTofusedIdx[*alias] = i;
+  }
+
+  DenseMap<unsigned, unsigned> fn2ArgToFusedArgMap;
+  SmallVector<std::pair<unsigned, unsigned>, 4> newFusedArgAliases;
+  for (unsigned i = 0; i < fn1.getNumArguments(); ++i) {
+    if (auto alias = getArgAlias(fn1, i))
+      newFusedArgAliases.push_back({i, *alias});
+  }
+
+  for (unsigned i = 0; i < fn2ArgTypes.size(); ++i) {
+    auto fn2Alias = getArgAlias(fn2, i);
+    if (!fn2Alias) {
+      fn2ArgToFusedArgMap[i] = fusedArgTypes.size();
+      fusedArgTypes.push_back(fn2ArgTypes[i]);
+      continue;
+    }
+    auto existingIt = aliasTofusedIdx.find(*fn2Alias);
+    if (existingIt != aliasTofusedIdx.end()) {
+      fn2ArgToFusedArgMap[i] = existingIt->second;
+    } else {
+      unsigned newIdx = fusedArgTypes.size();
+      fn2ArgToFusedArgMap[i] = newIdx;
+      aliasTofusedIdx[*fn2Alias] = newIdx;
+      newFusedArgAliases.push_back({newIdx, *fn2Alias});
+      fusedArgTypes.push_back(fn2ArgTypes[i]);
+    }
+  }
+
+  // Create fused function.
+  auto fusedFuncType =
+      FunctionType::get(ctx, fusedArgTypes, fn1.getResultTypes());
+  std::string fusedName = fn1.getName().str() + "_h_" + fn2.getName().str();
+
+  builder.setInsertionPointAfter(fn2);
+  auto fusedFunc =
+      triton::FuncOp::create(builder, fn1.getLoc(), fusedName, fusedFuncType);
+  if (fn1.isPublic())
+    fusedFunc.setPublic();
+
+  auto i32Ty = IntegerType::get(ctx, 32);
+  for (auto [fusedIdx, aliasId] : newFusedArgAliases)
+    fusedFunc.setArgAttr(fusedIdx, kArgAliasAttr,
+                         IntegerAttr::get(i32Ty, aliasId));
+
+  Block *entryBlock = fusedFunc.addEntryBlock();
+  builder.setInsertionPointToStart(entryBlock);
+
+  // Build set of shared alias IDs for load dedup.
+  DenseSet<unsigned> sharedAliasSet(sharedAliases.begin(), sharedAliases.end());
+
+  // --- Clone fn1's entire body (loads, compute, stores — all of it). ---
+  IRMapping fn1Mapping;
+  Block &fn1Entry = fn1.getBody().front();
+  for (unsigned i = 0; i < fn1Entry.getNumArguments(); ++i)
+    fn1Mapping.map(fn1Entry.getArgument(i), entryBlock->getArgument(i));
+
+  // Track shared input load values: alias ID → SSA value.
+  DenseMap<unsigned, Value> sharedLoadValues;
+
+  for (auto &op : fn1Entry.without_terminator()) {
+    Operation *cloned = builder.clone(op, fn1Mapping);
+    // Record shared loads.
+    if (auto loadOp = dyn_cast<triton::LoadOp>(&op)) {
+      auto [base, _] = tracePointerBase(loadOp.getPtr());
+      auto argIt = node1.baseToArgIdx.find(base);
+      if (argIt != node1.baseToArgIdx.end()) {
+        auto aliasIt = node1.argToAlias.find(argIt->second);
+        if (aliasIt != node1.argToAlias.end() &&
+            sharedAliasSet.contains(aliasIt->second)) {
+          // Use the cloned result as the shared value.
+          sharedLoadValues[aliasIt->second] =
+              fn1Mapping.lookupOrDefault(loadOp.getResult());
+        }
+      }
+    }
+  }
+
+  // --- Clone fn2's body, deduplicating shared input loads. ---
+  IRMapping fn2Mapping;
+  Block &fn2Entry = fn2.getBody().front();
+  for (unsigned i = 0; i < fn2Entry.getNumArguments(); ++i) {
+    unsigned fusedIdx = fn2ArgToFusedArgMap[i];
+    fn2Mapping.map(fn2Entry.getArgument(i), entryBlock->getArgument(fusedIdx));
+  }
+
+  for (auto &op : fn2Entry.without_terminator()) {
+    bool isSharedLoad = false;
+    if (auto loadOp = dyn_cast<triton::LoadOp>(&op)) {
+      auto [base, _] = tracePointerBase(loadOp.getPtr());
+      auto argIt = node2.baseToArgIdx.find(base);
+      if (argIt != node2.baseToArgIdx.end()) {
+        auto aliasIt = node2.argToAlias.find(argIt->second);
+        if (aliasIt != node2.argToAlias.end() &&
+            sharedAliasSet.contains(aliasIt->second)) {
+          auto sharedIt = sharedLoadValues.find(aliasIt->second);
+          if (sharedIt != sharedLoadValues.end()) {
+            fn2Mapping.map(loadOp.getResult(), sharedIt->second);
+            isSharedLoad = true;
+            LDBG("Horizontal: deduplicating load of shared alias "
+                 << aliasIt->second);
+          }
+        }
+      }
+    }
+    if (!isSharedLoad)
+      builder.clone(op, fn2Mapping);
+  }
+
+  // Terminator: fn2's return (both functions have ReturnOp).
+  Block &fn2Block = fn2.getBody().front();
+  if (auto retOp = dyn_cast<triton::ReturnOp>(fn2Block.getTerminator()))
+    builder.clone(*retOp, fn2Mapping);
+  else
+    triton::ReturnOp::create(builder, fn2.getLoc());
+
+  return fusedFunc;
+}
 
 // The Pass — Iterative Fusion on Bipartite Graph (Algorithm 2)
 class KernelFusionPass : public impl::TritonKernelFusionBase<KernelFusionPass> {
 public:
+  using impl::TritonKernelFusionBase<KernelFusionPass>::TritonKernelFusionBase;
+
   void runOnOperation() override {
     // Gate behind environment variable.
     if (!triton::tools::getBoolEnv("TRITON_ENABLE_KERNEL_FUSION")) {
@@ -1017,15 +1533,25 @@ public:
           continue;
         }
 
-        // Find intermediate tensors with OneToOne mapping.
+        // Find intermediate tensors with OneToOne or Broadcast mapping.
         auto intermediates = findIntermediateTensors(prodNode, consNode);
         if (intermediates.empty()) {
-          LDBG("  REJECTED: no intermediate tensors with OneToOne dependency");
+          LDBG("  REJECTED: no intermediate tensors with fusible dependency");
           continue;
         }
 
         LDBG("  Found " << intermediates.size()
                         << " intermediate tensor(s) to eliminate");
+
+        // Cost model check (C8): reject if fusion is unprofitable.
+        auto cost =
+            estimateFusionCost(prodNode.func, consNode.func, intermediates);
+        if (!cost.profitable) {
+          LDBG("  REJECTED by cost model: memSaved="
+               << cost.memBytesSaved << " estRegsFused=" << cost.estRegsFused
+               << " estRegsUnfused=" << cost.estRegsUnfused);
+          continue;
+        }
 
         // --- Perform fusion ---
         triton::FuncOp fused =
@@ -1055,6 +1581,60 @@ public:
         dag = buildBipartiteDAG(moduleOp);
         changed = true;
         break; // Restart scan with fresh DAG.
+      }
+    }
+
+    LDBG("=== Phase 1 (Vertical + Broadcast Fusion) Complete ===");
+
+    // --- Phase 2: Horizontal fusion ---
+    LDBG("=== Phase 2: Horizontal Fusion ===");
+    bool hChanged = true;
+    while (hChanged) {
+      hChanged = false;
+      auto freshDag = buildBipartiteDAG(moduleOp);
+      auto hCandidates = findHorizontalCandidates(freshDag);
+
+      for (auto &cand : hCandidates) {
+        auto &cn1 = freshDag.compNodes[cand.kernel1Idx];
+        auto &cn2 = freshDag.compNodes[cand.kernel2Idx];
+
+        LDBG("Considering horizontal fusion: " << cn1.func.getName() << " + "
+                                               << cn2.func.getName());
+
+        // No atomics.
+        if (containsAtomics(cn1.func) || containsAtomics(cn2.func)) {
+          LDBG("  REJECTED: contains atomic ops");
+          continue;
+        }
+        // Both must have single-block bodies.
+        if (cn1.func.isDeclaration() || cn2.func.isDeclaration() ||
+            !cn1.func.getBody().hasOneBlock() ||
+            !cn2.func.getBody().hasOneBlock()) {
+          LDBG("  REJECTED: declaration or multi-block body");
+          continue;
+        }
+
+        auto fused =
+            fuseHorizontal(cn1, cn2, cand.sharedInputAliases, moduleOp);
+        if (!fused) {
+          LDBG("  FAILED: horizontal fusion returned nullptr");
+          continue;
+        }
+
+        if (!moduleOp.verify().succeeded()) {
+          LDBG("  FAILED: module verification failed after horizontal fusion");
+          fused.erase();
+          continue;
+        }
+
+        LDBG("  SUCCESS: horizontally fused " << cn1.func.getName() << " + "
+                                              << cn2.func.getName() << " -> "
+                                              << fused.getName());
+
+        cn1.func.erase();
+        cn2.func.erase();
+        hChanged = true;
+        break; // Restart with fresh DAG.
       }
     }
 

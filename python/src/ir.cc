@@ -813,6 +813,16 @@ void init_triton_ir(py::module &&m) {
             self.setArgAttr(arg_no, name, IntegerAttr::get(attrTy, val));
           },
           ret::reference)
+      .def("get_arg_attr",
+           [](FuncOp &self, int arg_no, const std::string &name) -> py::object {
+             if (arg_no >= static_cast<int>(self.getNumArguments()))
+               throw pybind11::index_error(
+                   "Function argument index out of range");
+             auto attr = self.getArgAttrOfType<IntegerAttr>(arg_no, name);
+             if (!attr)
+               return py::none();
+             return py::int_(attr.getInt());
+           })
       //  .def("has_attr", &::FuncOp::hasAttr)
       .def_property_readonly("type", &FuncOp::getFunctionType)
       .def("reset_type", &FuncOp::setType);
