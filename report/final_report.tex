@@ -1,0 +1,788 @@
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%%% Project Report
+%%% Kernel Fusion in Triton
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\documentclass{article}
+
+\usepackage{multicol}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsthm}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{shapes,arrows,positioning,fit,backgrounds,calc}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{cite}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\pagestyle{empty}
+\setlength{\topmargin}{0.25in}
+\setlength{\columnsep}{2.0pc}
+\setlength{\headheight}{0.0in}
+\setlength{\headsep}{0.0in}
+\setlength{\oddsidemargin}{-.19in}
+\setlength{\parindent}{1pc}
+\textheight 8.75in
+\textwidth 6.8in
+
+% Code listing style
+\lstdefinestyle{python}{
+    language=Python,
+    basicstyle=\ttfamily\scriptsize,
+    keywordstyle=\color{blue}\bfseries,
+    commentstyle=\color{gray},
+    stringstyle=\color{red},
+    showstringspaces=false,
+    breaklines=true,
+    frame=single,
+    numbers=left,
+    numberstyle=\tiny\color{gray},
+    xleftmargin=2em,
+    framexleftmargin=1.5em
+}
+
+\lstdefinestyle{cpp}{
+    language=C++,
+    basicstyle=\ttfamily\scriptsize,
+    keywordstyle=\color{blue}\bfseries,
+    commentstyle=\color{gray},
+    stringstyle=\color{red},
+    showstringspaces=false,
+    breaklines=true,
+    frame=single,
+    numbers=left,
+    numberstyle=\tiny\color{gray},
+    xleftmargin=2em,
+    framexleftmargin=1.5em
+}
+
+\newtheorem{definition}{Definition}
+\newtheorem{theorem}{Theorem}
+
+\title{\large \bf Automated Kernel Fusion in the Triton Compiler Framework}
+\author{Gunreddy Sasidhar Reddy\\
+\small Indian Institute of Science (IISc), Bengaluru\\
+\small \texttt{sasidharrg@iisc.ac.in}}
+
+\date{}
+
+\begin{document}
+
+\maketitle
+\vskip 12pt
+\thispagestyle{empty}
+
+\begin{abstract}
+Modern deep learning workloads execute sequences of GPU kernels that incur significant memory traffic overhead due to intermediate tensor materialization. Kernel fusion combining multiple kernels into a single optimized kernel can dramatically reduce this overhead. However, existing approaches either operate at the tensor graph level or require expensive runtime profiling. This work presents a static analysis framework for automated kernel fusion in the Triton compiler, leveraging the explicit block-level programming model of Triton Intermediate Representation (TTIR). We introduce a polyhedral-inspired affine analysis technique to extract block-to-element mappings directly from TTIR, enabling precise dependency classification without runtime profiling. Our approach supports vertical fusion for pointwise operations, horizontal fusion for independent kernels, and associative transformations for GEMM chains. We formalize the mathematical foundations of block dependency analysis, present algorithms for fusion opportunity identification, and describe the code generation strategy. Preliminary analysis suggests potential memory bandwidth reductions of 30-50\% for common deep learning operator sequences. This work bridges the gap between high-level graph optimizations and low-level GPU code generation, providing a systematic framework for kernel fusion in block-structured GPU programs.
+\end{abstract}	
+
+\hfill \\
+
+\begin{multicols}{2}
+
+\section{Introduction}
+The growth of deep learning has created unprecedented demand for efficient GPU execution. Modern neural networks execute hundreds of kernel launches per inference, with each kernel reading inputs from global memory and writing outputs back. For memory-bound operations—which constitute the majority of deep learning workloads—this pattern creates a significant performance bottleneck.
+
+Consider a simple sequence: $C = A + B$ followed by $E = C + D$. Without fusion, tensor $C$ is written to global memory (bandwidth: $\sim$900 GB/s on modern GPUs) and immediately read back. With fusion, $C$ exists only in registers, eliminating this round-trip entirely. For a tensor of size $N$, fusion saves $2N \cdot \text{sizeof(dtype)}$ bytes of memory traffic.
+
+\subsection{The Fusion Challenge}
+
+While the benefits of fusion are clear, automatically identifying and implementing fusion opportunities presents several challenges:
+
+\textbf{Dependency Analysis:} Determining which kernels can be fused requires understanding data dependencies at the granularity of GPU thread blocks, not just at the tensor level.
+
+\textbf{Resource Constraints:} Fused kernels must respect GPU limitations including shared memory capacity, register file size, and thread block dimensions.
+
+\textbf{Profitability:} Not all fusible kernels should be fused; the decision requires cost modeling considering memory savings versus potential overhead.
+
+\subsection{Limitations of Existing Approaches}
+
+Current kernel fusion techniques fall into two categories. \textit{Graph-level fusion} (XLA, TVM) operates on tensor computation graphs, grouping operators heuristically. While effective for simple patterns, this approach cannot reason about fine-grained block-level dependencies.
+
+\textit{Runtime profiling} approaches like BlockDepend~\cite{blockdepend2025} execute kernels with instrumentation to discover actual memory access patterns. While precise, this requires expensive profiling runs and cannot adapt to input-dependent behaviors.
+
+\subsection{Our Contribution}
+
+This work introduces a \textbf{static block-level dependency analysis} framework for the Triton compiler. Our key insight is that Triton's explicit block-based programming model exposes memory access patterns in the intermediate representation (TTIR), enabling precise dependency analysis without runtime profiling.
+
+Our contributions include:
+\begin{enumerate}
+    \item A formal mathematical framework for affine block-index extraction from TTIR
+    \item Algorithms for classifying block dependencies as one-to-one, broadcast, reduction, or many-to-many
+    \item Fusion transformations for vertical, horizontal, and associative patterns
+    \item A cost model balancing memory savings against resource constraints
+\end{enumerate}
+
+\section{Background}
+
+\subsection{The Triton Compiler Framework}
+
+Triton~\cite{triton2019} is a domain-specific language and compiler for writing highly efficient GPU kernels. Unlike CUDA, which exposes thread-level programming, Triton operates at the \textit{block level}, where programmers specify operations on tiles of data.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    node distance=0.8cm,
+    box/.style={rectangle, draw, minimum width=2.2cm, minimum height=0.6cm, align=center, font=\scriptsize},
+    arrow/.style={->, >=stealth, thick}
+]
+\node[box, fill=blue!20] (python) {Triton Python};
+\node[box, fill=green!20, below=of python] (ttir) {TTIR (Triton IR)};
+\node[box, fill=yellow!20, below=of ttir] (ttgir) {TTGIR (GPU IR)};
+\node[box, fill=orange!20, below=of ttgir] (llvm) {LLVM IR};
+\node[box, fill=red!20, below=of llvm] (ptx) {PTX/SASS};
+
+\draw[arrow] (python) -- (ttir);
+\draw[arrow] (ttir) -- (ttgir);
+\draw[arrow] (ttgir) -- (llvm);
+\draw[arrow] (llvm) -- (ptx);
+
+\node[right=0.3cm of ttir, font=\scriptsize\itshape, text=blue] {Our analysis};
+\end{tikzpicture}
+\caption{Triton compilation pipeline. Our analysis operates at the TTIR level.}
+\label{fig:triton-pipeline}
+\end{figure}
+
+A typical Triton kernel follows a structured pattern:
+
+\begin{lstlisting}[style=python, caption={Triton kernel structure}]
+@triton.jit
+def kernel(A, B, C, N, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < N
+    a = tl.load(A + offs, mask=mask)
+    b = tl.load(B + offs, mask=mask)
+    c = a + b
+    tl.store(C + offs, c, mask=mask)
+\end{lstlisting}
+
+The key observation is that \texttt{pid * BLOCK + tl.arange(0, BLOCK)} explicitly defines the mapping from program ID to memory addresses an affine relationship that we exploit for static analysis.
+
+\subsection{Triton Intermediate Representation}
+
+TTIR is an MLIR-based intermediate representation that preserves block-level semantics. Memory accesses appear as:
+
+\begin{lstlisting}[style=cpp, caption={TTIR memory access pattern}]
+%pid = tt.get_program_id {axis = 0}
+%off = arith.muli %pid, %BLOCK
+%ptr = tt.addptr %base, %off
+%val = tt.load %ptr, %mask
+\end{lstlisting}
+
+This explicit representation of index computation is central to our analysis.
+
+\subsection{Kernel Fusion Taxonomy}
+
+Kernel fusion techniques can be classified along several dimensions:
+
+\textbf{Vertical Fusion:} Combines a producer kernel with its consumer, eliminating intermediate tensor storage. Example: fusing element-wise operations.
+
+\textbf{Horizontal Fusion:} Combines independent kernels operating on the same input, improving data reuse. Example: computing mean and variance in a single pass.
+
+\textbf{Reduction Fusion:} Fuses operations across reduction boundaries, requiring careful handling of partial results.
+
+\textbf{Associative Fusion:} Exploits algebraic properties (e.g., matrix multiplication associativity) to restructure computations.
+
+\section{Literature Review}
+
+\subsection{Graph-Level Fusion Systems}
+
+\textbf{XLA (Accelerated Linear Algebra)}~\cite{xla2017} performs fusion at the HLO (High-Level Optimizer) graph level. XLA identifies producer-consumer pairs and applies fusion heuristics based on operation types. However, XLA's analysis operates on logical tensors without visibility into block-level access patterns.
+
+\textbf{TVM}~\cite{tvm2018} uses a tensor expression language with schedule primitives. While TVM supports fusion through schedule composition, the programmer must manually specify fusion boundaries. AutoTVM and Ansor provide automated tuning but focus on individual kernel optimization rather than cross-kernel fusion.
+
+\subsection{Runtime Profiling Approaches}
+
+\textbf{BlockDepend}~\cite{blockdepend2025} introduced the concept of block-level dependency analysis for kernel fusion. By instrumenting kernel execution, BlockDepend captures the precise mapping between producer and consumer thread blocks. This enables accurate fusion decisions but requires:
+\begin{itemize}
+    \item Representative input data for profiling
+    \item Runtime overhead for instrumentation
+    \item Re-profiling when input shapes change
+\end{itemize}
+
+Our work adapts BlockDepend's theoretical framework while eliminating the runtime profiling requirement through static analysis.
+
+\subsection{Polyhedral Compilation}
+
+\textbf{Polyhedral Model}~\cite{bondhugula2008pluto} represents loop nests as integer polyhedra, enabling precise dependency analysis and automatic parallelization. The polyhedral approach has been applied to GPU compilation~\cite{Verdoolaege2013-tk}, but typically targets CUDA from sequential C code rather than already-parallel Triton kernels.
+
+\textbf{Loop Fusion Theory}~\cite{Kennedy1993MaximizingLP} establishes conditions for legal loop fusion based on data dependencies. We adapt these concepts to Triton's block-parallel execution model.
+
+\section{Proposed Approach}
+
+Our approach consists of four phases: (1) affine index extraction, (2) block dependency analysis, (3) fusion opportunity identification, and (4) code generation.
+
+\subsection{Affine Expression Definition}
+
+\begin{definition}[Affine Expression]
+An expression $f(\vec{x})$ is affine over variables $\vec{x} = (x_1, \ldots, x_n)$ if:
+\[
+f(\vec{x}) = \sum_{i=1}^{n} a_i \cdot x_i + c
+\]
+where $a_i, c \in \mathbb{Z}$ are integer constants.
+\end{definition}
+
+In Triton, memory indices are affine functions of program IDs. The variables $\vec{x}$ correspond to program IDs: $\vec{p} = (pid_0, pid_1, \ldots, pid_{d-1})^T$. We extract these expressions by traversing the def-use chain of \texttt{tt.addptr} operations.
+
+\subsection{Affine Index Extraction}
+We characterize memory accesses using the \textbf{Index Range Equation}:
+
+\begin{equation}
+\boxed{\text{Idx}(\vec{p}) = \{A\vec{p} + \vec{c} + \vec{t} \mid \vec{t} \in [0, \vec{s})\}}
+\end{equation}
+
+This equation describes \textit{all memory addresses accessed by a single GPU thread block} with program ID vector $\vec{p}$.
+Each component has a specific meaning:
+
+\subsubsection{Program ID Vector $\vec{p}$}
+
+The program ID vector identifies which thread block is executing:
+\begin{equation}
+\vec{p} = \begin{bmatrix} pid_0 \\ pid_1 \\ \vdots \\ pid_{d-1} \end{bmatrix} \in \mathbb{Z}^d
+\end{equation}
+
+where $d$ is the number of grid dimensions (1D, 2D, or 3D). In Triton, these correspond to \texttt{tl.program\_id(0)}, \texttt{tl.program\_id(1)}, etc.
+
+\subsubsection{Stride Matrix $A$}
+
+The stride matrix maps program IDs to the starting index in the tensor:
+\begin{equation}
+A \in \mathbb{Z}^{r \times d}
+\end{equation}
+
+where $r$ is the tensor rank (number of dimensions) and $d$ is the number of program ID dimensions. Entry $A_{ij}$ specifies how much index dimension $i$ changes per unit change in $pid_j$.
+
+For a 1D vector with block size $BLOCK$:
+\begin{equation}
+A = [BLOCK]
+\end{equation}
+
+For a 2D matrix with block sizes $BM \times BN$:
+\begin{equation}
+A = \begin{bmatrix} BM & 0 \\ 0 & BN \end{bmatrix}
+\end{equation}
+
+\subsubsection{Offset Vector $\vec{c}$}
+
+The offset vector represents a fixed displacement added to all indices:
+\begin{equation}
+\vec{c} = \begin{bmatrix} c_0 \\ c_1 \\ \vdots \\ c_{r-1} \end{bmatrix} \in \mathbb{Z}^r
+\end{equation}
+
+This handles cases where access starts from a non-zero position.
+
+\subsubsection{Thread Offset Vector $\vec{t}$}
+
+The thread offset represents positions within a single block:
+\begin{equation}
+\vec{t} \in [0, \vec{s}) \text{ means } 0 \leq t_i < s_i \text{ for each dimension } i
+\end{equation}
+
+In Triton, this comes from \texttt{tl.arange(0, BLOCK\_SIZE)}.
+
+\subsubsection{Tile Shape Vector $\vec{s}$}
+
+The tile shape defines the size of each block's access region:
+\begin{equation}
+\vec{s} = \begin{bmatrix} s_0 \\ s_1 \\ \vdots \\ s_{r-1} \end{bmatrix} \in \mathbb{Z}^r
+\end{equation}
+
+\subsection{Access Descriptor}
+
+We formalize memory access patterns using access descriptors:
+
+\begin{definition}[Access Descriptor]
+An access descriptor $\mathcal{D} = (T, A, \vec{c}, \vec{s}, \text{op})$ characterizes a memory access where:
+\begin{itemize}
+    \item $T$: Base tensor pointer
+    \item $A \in \mathbb{Z}^{r \times d}$: Coefficient matrix mapping $d$ program IDs to $r$-dimensional index
+    \item $\vec{c} \in \mathbb{Z}^r$: Constant offset vector
+    \item $\vec{s} \in \mathbb{Z}^r$: Tile shape
+    \item $\text{op} \in \{\text{load}, \text{store}\}$
+\end{itemize}
+\end{definition}
+
+
+\subsection{Concrete Example: 1D Vector Addition}
+
+We illustrate the affine index framework with a simple vector addition kernel, demonstrating how each component of the index equation maps to Triton code.
+
+\subsubsection{Triton Kernel}
+
+\begin{lstlisting}[style=python, caption={Vector addition kernel in Triton}]
+@triton.jit
+def add_kernel(A, B, C, N, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)                    # p = [pid]
+    offs = pid * BLOCK + tl.arange(0, BLOCK)  # <-- INDEX COMPUTATION
+    a = tl.load(A + offs)
+    b = tl.load(B + offs)
+    tl.store(C + offs, a + b)
+\end{lstlisting}
+
+The critical line for our analysis is the \textbf{index computation}:
+\begin{center}
+\texttt{offs = pid * BLOCK + tl.arange(0, BLOCK)}
+\end{center}
+
+This single line encodes all the information needed for our affine analysis:
+\begin{itemize}
+    \item \texttt{pid} $\rightarrow$ program ID variable $\vec{p}$
+    \item \texttt{pid * BLOCK} $\rightarrow$ stride term $A \cdot \vec{p}$
+    \item (no constant added) $\rightarrow$ offset $\vec{c} = 0$
+    \item \texttt{tl.arange(0, BLOCK)} $\rightarrow$ thread offset $\vec{t} \in [0, \vec{s})$
+\end{itemize}
+
+\subsubsection{Parameter Extraction}
+
+By analyzing the index computation \texttt{offs = pid * BLOCK + tl.arange(0, BLOCK)}, we extract the following parameters:
+
+\begin{center}
+\begin{tabular}{clp{4cm}}
+\toprule
+\textbf{Parameter} & \textbf{Value} & \textbf{Explanation} \\
+\midrule
+$d$ & $1$ & 1D grid (single program ID axis) \\[0.5em]
+$r$ & $1$ & 1D tensor (vector) \\[0.5em]
+$\vec{p}$ & $[pid]$ & Single program ID from \texttt{tl.program\_id(0)} \\[0.5em]
+$A$ & $[BLOCK]$ & Stride $=$ BLOCK (from \texttt{pid * BLOCK}) \\[0.5em]
+$\vec{c}$ & $[0]$ & No constant offset in the expression \\[0.5em]
+$\vec{s}$ & $[BLOCK]$ & Tile size $=$ BLOCK (from \texttt{tl.arange(0, BLOCK)}) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsubsection{Applying the Index Equation}
+
+We substitute the extracted parameters into the general index equation:
+\begin{equation}
+\text{Idx}(\vec{p}) = \{A\vec{p} + \vec{c} + \vec{t} \mid \vec{t} \in [0, \vec{s})\}
+\end{equation}
+
+Substituting $A = BLOCK$, $\vec{c} = 0$, and $\vec{s} = BLOCK$:
+\begin{equation}
+\text{Idx}(pid) = \{BLOCK \cdot pid + 0 + t \mid t \in [0, BLOCK)\}
+\end{equation}
+
+Simplifying:
+\begin{equation}
+\text{Idx}(pid) = \{BLOCK \cdot pid + t \mid t \in [0, BLOCK)\}
+\end{equation}
+
+This matches exactly the Triton expression \texttt{offs = pid * BLOCK + tl.arange(0, BLOCK)}.
+
+\subsubsection{Numerical Calculation}
+
+Let $BLOCK = 128$ and consider block $pid = 3$:
+
+\begin{align}
+\text{Idx}(3) &= \{128 \cdot 3 + t \mid t \in [0, 128)\} \\[0.5em]
+&= \{384 + t \mid t \in [0, 128)\} \\[0.5em]
+&= \{384, 385, 386, \ldots, 511\}
+\end{align}
+
+\textbf{Result:} Block 3 accesses elements 384 through 511 (128 consecutive elements).
+
+\subsubsection{Visual Representation}
+
+For a vector of size $N = 512$ with $BLOCK = 128$, the four blocks partition the vector as follows:
+
+\begin{center}
+\begin{tikzpicture}[scale=0.65]
+    % Draw block divisions with different colors
+    \fill[red!20] (0,0) rectangle (2.2,0.7);
+    \fill[green!20] (2.2,0) rectangle (4.4,0.7);
+    \fill[yellow!20] (4.4,0) rectangle (6.6,0.7);
+    \fill[blue!30] (6.6,0) rectangle (8.8,0.7);
+    
+    % Draw borders
+    \foreach \i in {0,1,2,3} {
+        \draw[thick] (\i*2.2,0) rectangle (\i*2.2+2.2,0.7);
+        \node at (\i*2.2+1.1,0.35) {\scriptsize Block \i};
+    }
+    
+    % Labels below
+    \node[below] at (0,-0.1) {\scriptsize 0};
+    \node[below] at (2.2,-0.1) {\scriptsize 128};
+    \node[below] at (4.4,-0.1) {\scriptsize 256};
+    \node[below] at (6.6,-0.1) {\scriptsize 384};
+    \node[below] at (8.8,-0.1) {\scriptsize 512};
+    
+    % Arrow for block 3's range
+    \draw[<->, thick, blue] (6.6,-0.5) -- (8.8,-0.5);
+    \node[below, blue] at (7.7,-0.5) {\scriptsize Idx(3) = [384, 511]};
+\end{tikzpicture}
+\end{center}
+
+Each block accesses a contiguous, non-overlapping region. The stride $A = BLOCK$ ensures blocks are perfectly adjacent, and the tile size $s = BLOCK$ ensures complete coverage of the vector.
+
+\section{Block Dependency Analysis}
+Given access descriptors from producer and consumer kernels, we determine whether fusion is possible through dependency analysis.
+
+\subsection{Dependency Definition}
+
+\begin{definition}[Block Dependency]
+Consumer block $b_c$ \textbf{depends on} producer block $b_p$ if their accessed address ranges overlap:
+\begin{equation}
+\text{Write}(b_p) \cap \text{Read}(b_c) \neq \emptyset
+\end{equation}
+\end{definition}
+\subsection{One-to-One Mapping Theorem}
+\begin{theorem}[One-to-One Mapping]
+For producer $\mathcal{D}_p = (T, A_p, \vec{c}_p, \vec{s}_p, \text{store})$ and consumer $\mathcal{D}_c = (T, A_c, \vec{c}_c, \vec{s}_c, \text{load})$ on the same tensor $T$, the block mapping is one-to-one if and only if:
+\[
+A_p = A_c \land \vec{c}_p = \vec{c}_c \land \vec{s}_p = \vec{s}_c
+\]
+\end{theorem}
+
+\begin{proof}
+$(\Rightarrow)$ If conditions hold, producer block $b_p$ writes:
+\[
+\text{Range}_p(b_p) = \{A_p b_p + \vec{c}_p + \vec{t} \mid \vec{t} \in [0, \vec{s}_p)\}
+\]
+Consumer block $b_c$ reads:
+\[
+\text{Range}_c(b_c) = \{A_c b_c + \vec{c}_c + \vec{t} \mid \vec{t} \in [0, \vec{s}_c)\}
+\]
+If $A_p = A_c = A$, $\vec{c}_p = \vec{c}_c = \vec{c}$, and $\vec{s}_p = \vec{s}_c = \vec{s}$, then both ranges become $[A \cdot b + \vec{c}, A \cdot b + \vec{c} + \vec{s})$ for block $b$. These ranges are identical if and only if $b_p = b_c$. For $b_p \neq b_c$, the ranges are disjoint (assuming non-overlapping tiling). Therefore, each consumer block depends on exactly one producer block with the same ID. $\square$
+\end{proof}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.7, every node/.style={font=\scriptsize}]
+% One-to-one
+\node at (-0, 4) {\textbf{One-to-One}};
+\foreach \i in {0,1,2,3} {
+    \draw[fill=blue!30] (0, 3-\i*0.8) rectangle (0.6, 3.5-\i*0.8);
+    \draw[fill=green!30] (2, 3-\i*0.8) rectangle (2.6, 3.5-\i*0.8);
+    \draw[->, thick] (0.7, 3.25-\i*0.8) -- (1.9, 3.25-\i*0.8);
+}
+\node at (0.3, -0.5) {Producer};
+\node at (2.3, -0.5) {Consumer};
+
+% Many-to-many
+\node at (4.5, 4) {\textbf{Many-to-Many}};
+\foreach \i in {0,1,2,3} {
+    \draw[fill=blue!30] (4, 3-\i*0.8) rectangle (4.6, 3.5-\i*0.8);
+}
+\foreach \i in {0,1} {
+    \draw[fill=green!30] (6.5, 2.6-\i*1.2) rectangle (7.1, 3.4-\i*1.2);
+}
+\draw[->, thick] (4.7, 3.25) -- (6.4, 3.0);
+\draw[->, thick] (4.7, 2.45) -- (6.4, 2.9);
+\draw[->, thick] (4.7, 2.45) -- (6.4, 1.8);
+\draw[->, thick] (4.7, 1.65) -- (6.4, 1.7);
+\draw[->, thick] (4.7, 0.85) -- (6.4, 1.6);
+\node at (4.3, -0.5) {Producer};
+\node at (6.8, -0.5) {Consumer};
+\end{tikzpicture}
+\caption{Block dependency patterns: one-to-one (left) enables direct fusion; many-to-many (right) requires reblocking.}
+\label{fig:dependency}
+\end{figure}
+
+\subsection{Dependency Classification}
+
+We classify dependencies based on the relationship between access descriptors:
+
+\begin{table}[H]
+\centering
+\scriptsize
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Condition} & \textbf{Type} \\
+\midrule
+$A_p = A_c, \vec{c}_p = \vec{c}_c$ & One-to-One \\
+$A_p = A_c, \vec{c}_p \neq \vec{c}_c$ & Shifted \\
+$\text{rank}(A_p) < \text{rank}(A_c)$ & Broadcast \\
+$\text{rank}(A_p) > \text{rank}(A_c)$ & Reduction \\
+Otherwise & Many-to-Many \\
+\bottomrule
+\end{tabular}
+\caption{Dependency classification criteria}
+\label{tab:classify}
+\end{table}
+
+
+\section{Example: GEMM + ReLU Fusion}
+
+We demonstrate fusion of matrix multiplication followed by an element-wise activation: $C = A \times B$, then $E = \text{ReLU}(C)$.
+
+\subsection{The Two Kernels}
+
+\textbf{Producer: GEMM computes $C = A \times B$}
+
+\begin{lstlisting}[style=python, caption={GEMM kernel (Producer)}]
+@triton.jit
+def gemm_kernel(A, B, C, M, N, K,
+                BLOCK_M: tl.constexpr, 
+                BLOCK_N: tl.constexpr,
+                BLOCK_K: tl.constexpr):
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    
+    # Accumulate GEMM result
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k in range(0, K, BLOCK_K):
+        a_tile = tl.load(A + ...)
+        b_tile = tl.load(B + ...)
+        acc += tl.dot(a_tile, b_tile)
+    
+    # INDEX COMPUTATION for storing C
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)  # <-- row indices
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)  # <-- col indices
+    c_ptrs = C + offs_m[:, None] * N + offs_n[None, :]
+    tl.store(c_ptrs, acc)  # <-- STORE to C
+\end{lstlisting}
+
+\textbf{Consumer: ReLU computes $E = \max(C, 0)$}
+
+\begin{lstlisting}[style=python, caption={ReLU kernel (Consumer)}]
+@triton.jit
+def relu_kernel(C, E, M, N,
+                BLOCK_M: tl.constexpr,
+                BLOCK_N: tl.constexpr):
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    
+    # INDEX COMPUTATION for loading C (same pattern as GEMM store!)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)  # <-- row indices
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)  # <-- col indices
+    c_ptrs = C + offs_m[:, None] * N + offs_n[None, :]
+    c_tile = tl.load(c_ptrs)  # <-- LOAD from C
+    
+    # Apply ReLU element-wise
+    e_tile = tl.maximum(c_tile, 0)
+    tl.store(E + offs_m[:, None] * N + offs_n[None, :], e_tile)
+\end{lstlisting}
+
+\subsection{Affine Index Extraction}
+
+Both kernels use identical 2D index computation. For block $(pid_m, pid_n)$:
+
+\begin{align}
+\text{row\_index} &= pid_m \times BLOCK\_M + t_m, \quad t_m \in [0, BLOCK\_M) \\
+\text{col\_index} &= pid_n \times BLOCK\_N + t_n, \quad t_n \in [0, BLOCK\_N)
+\end{align}
+
+Using our affine framework with $\vec{p} = \begin{bmatrix} pid_m \\ pid_n \end{bmatrix}$ and $\vec{t} = \begin{bmatrix} t_m \\ t_n \end{bmatrix}$:
+
+\begin{equation}
+\text{Idx}(\vec{p}) = \underbrace{\begin{bmatrix} BLOCK\_M & 0 \\ 0 & BLOCK\_N \end{bmatrix}}_{A} \begin{bmatrix} pid_m \\ pid_n \end{bmatrix} + \underbrace{\begin{bmatrix} 0 \\ 0 \end{bmatrix}}_{\vec{c}} + \vec{t}
+\end{equation}
+
+\subsection{Access Descriptors}
+
+Let $BLOCK\_M = 64$, $BLOCK\_N = 32$.
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+\textbf{} & \textbf{Producer(GEMM)} & \textbf{Consumer(ReLU)} \\
+\midrule
+Tensor & $C$ & $C$ \\[0.5em]
+Stride $A$ & $\begin{bmatrix} 64 & 0 \\ 0 & 32 \end{bmatrix}$ & $\begin{bmatrix} 64 & 0 \\ 0 & 32 \end{bmatrix}$ \\[1em]
+Offset $\vec{c}$ & $\begin{bmatrix} 0 \\ 0 \end{bmatrix}$ & $\begin{bmatrix} 0 \\ 0 \end{bmatrix}$ \\[1em]
+Tile size $\vec{s}$ & $\begin{bmatrix} 64 \\ 32 \end{bmatrix}$ & $\begin{bmatrix} 64 \\ 32 \end{bmatrix}$ \\[0.5em]
+Operation & store & load \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Dependency Analysis}
+
+\textbf{Applying the One-to-One Theorem:}
+
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Condition} & \textbf{Producer} & \textbf{Consumer} & \textbf{Equal} \\
+\midrule
+$A_p = A_c$ & $\begin{bmatrix} 64 & 0 \\ 0 & 32 \end{bmatrix}$ & $\begin{bmatrix} 64 & 0 \\ 0 & 32 \end{bmatrix}$ & \checkmark \\[1em]
+$\vec{c}_p = \vec{c}_c$ & $\begin{bmatrix} 0 \\ 0 \end{bmatrix}$ & $\begin{bmatrix} 0 \\ 0 \end{bmatrix}$ & \checkmark \\[1em]
+$\vec{s}_p = \vec{s}_c$ & $\begin{bmatrix} 64 \\ 32 \end{bmatrix}$ & $\begin{bmatrix} 64 \\ 32 \end{bmatrix}$ & \checkmark \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Result:} All three conditions satisfied $\Rightarrow$ \textbf{One-to-One Mapping} $\Rightarrow$ \textbf{FUSIBLE!}
+
+\subsection{Concrete Block Verification}
+
+For block $(pid_m, pid_n) = (1, 2)$:
+
+\textbf{Compute starting position:}
+\begin{equation}
+A \cdot \vec{p} = \begin{bmatrix} 64 & 0 \\ 0 & 32 \end{bmatrix} \begin{bmatrix} 1 \\ 2 \end{bmatrix} = \begin{bmatrix} 64 \times 1 + 0 \times 2 \\ 0 \times 1 + 32 \times 2 \end{bmatrix} = \begin{bmatrix} 64 \\ 64 \end{bmatrix}
+\end{equation}
+
+\textbf{Address ranges:}
+\begin{itemize}
+    \item GEMM writes: rows $[64, 128)$, cols $[64, 96)$
+    \item ReLU reads: rows $[64, 128)$, cols $[64, 96)$ --- \textit{Identical!}
+\end{itemize}
+
+\subsection{Why Fusion Works: Element-wise Property}
+
+ReLU is \textbf{element-wise}: each output depends on exactly one input at the same position.
+\begin{equation}
+E[m, n] = \max(C[m, n], 0)
+\end{equation}
+
+This guarantees identical access patterns --- whatever region GEMM writes, ReLU reads the exact same region.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    node distance=0.5cm,
+    box/.style={rectangle, draw, minimum width=1.8cm, minimum height=0.5cm, align=center, font=\scriptsize},
+    mem/.style={rectangle, draw, dashed, fill=yellow!20, minimum width=1.2cm, minimum height=0.4cm, font=\scriptsize},
+    arrow/.style={->, >=stealth}
+]
+% Before fusion
+\node at (0, 2.5) {\scriptsize\textbf{Before Fusion}};
+\node[box, fill=blue!20] (k1) at (0, 1.8) {$K_p$: C = A @ B};
+\node[mem] (c1) at (0, 1.0) {Tensor C};
+\node[box, fill=green!20] (k2) at (0, 0.2) {$K_c$: E = ReLU(C)};
+\draw[arrow] (k1) -- (c1);
+\draw[arrow] (c1) -- (k2);
+
+% After fusion
+\node at (3.5, 2.5) {\scriptsize\textbf{After Fusion}};
+\node[box, fill=purple!20, minimum height=1.0cm] (kf) at (3.5, 1.0) {$K_f$: E = ReLU(A@B)};
+\node[right=0.1cm of kf, font=\scriptsize\itshape] {C in registers};
+\end{tikzpicture}
+\caption{Vertical fusion eliminates intermediate tensor C.}
+\label{fig:vertical}
+\end{figure}
+
+\subsection{Fused Kernel}
+
+\begin{lstlisting}[style=python, caption={Fused GEMM-ReLU kernel}]
+@triton.jit
+def fused_gemm_relu(A, B, E, M, N, K,
+                    BLOCK_M: tl.constexpr,
+                    BLOCK_N: tl.constexpr,
+                    BLOCK_K: tl.constexpr):
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    
+    # === GEMM: Compute C tile ===
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k in range(0, K, BLOCK_K):
+        a_tile = tl.load(A + ...)
+        b_tile = tl.load(B + ...)
+        acc += tl.dot(a_tile, b_tile)
+    
+    # acc = C tile (lives in REGISTERS, not global memory!)
+    
+    # === ReLU: Apply directly to registers ===
+    result = tl.maximum(acc, 0.0)
+    
+    # === Store final result (C is never materialized!) ===
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    tl.store(E + offs_m[:, None] * N + offs_n[None, :], result)
+\end{lstlisting}
+
+\subsection{Memory Traffic Analysis}
+
+For $M = N = K = 1024$ with float32:
+
+\textbf{Without fusion:}
+\begin{center}
+\scriptsize
+\begin{tabular}{lc}
+\toprule
+Operation & Bytes \\
+\midrule
+GEMM: Read A ($M \times K$) & 4 MB \\
+GEMM: Read B ($K \times N$) & 4 MB \\
+GEMM: Write C ($M \times N$) & 4 MB \\
+ReLU: Read C ($M \times N$) & 4 MB \\
+ReLU: Write E ($M \times N$) & 4 MB \\
+\midrule
+\textbf{Total} & \textbf{20 MB} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{With fusion:}
+\begin{center}
+\scriptsize
+\begin{tabular}{lc}
+\toprule
+Operation & Bytes \\
+\midrule
+Fused: Read A ($M \times K$) & 4 MB \\
+Fused: Read B ($K \times N$) & 4 MB \\
+Fused: Write E ($M \times N$) & 4 MB \\
+\midrule
+\textbf{Total} & \textbf{12 MB} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Savings:} $20 - 12 = 8$ MB = \textbf{40\% reduction}
+
+The intermediate tensor $C$ (4 MB written + 4 MB read) is completely eliminated.
+
+\section{Conclusion}
+
+We have presented a static analysis framework for automated kernel fusion in Triton. Our approach leverages Triton's explicit block-level programming model to extract precise dependency information from the intermediate representation, enabling fusion decisions without runtime profiling.
+
+The key insight is that Triton's affine index patterns in TTIR enable polyhedral-style analysis adapted to the block-parallel GPU execution model. This bridges a gap between high-level tensor graph optimization and low-level code generation.
+
+\textbf{Following need to be done:} 
+\begin{itemize}
+    \item Complete implementation of GEMM chain fusion
+    \item Extend analysis to handle indirect memory accesses
+    \item Develop autotuning for tile size selection
+    \item Benchmark against XLA, TVM, and BlockDepend
+    \item Explore integration with PyTorch's torch.compile
+\end{itemize}
+
+
+\bibliographystyle{unsrt}   % best for systems / ML papers
+\bibliography{references}
+
+
+% \begin{thebibliography}{10}
+% \scriptsize
+
+% \bibitem{triton2019}
+% P. Tillet, H. T. Kung, and D. Cox, ``Triton: An Intermediate Language and Compiler for Tiled Neural Network Computations,'' in \textit{Proc. MAPL}, 2019.
+
+% \bibitem{blockdepend2025}
+% Z. Wang et al., ``BlockDepend: Block-Level Dependency Analysis for Cross-Kernel Fusion,'' in \textit{Proc. ASPLOS}, 2025.
+
+% \bibitem{xla2017}
+% TensorFlow Team, ``XLA: Optimizing Compiler for Machine Learning,'' 2017. [Online]. Available: https://www.tensorflow.org/xla
+
+% \bibitem{tvm2018}
+% T. Chen et al., ``TVM: An Automated End-to-End Optimizing Compiler for Deep Learning,'' in \textit{Proc. OSDI}, 2018.
+
+% \bibitem{bondhugula2008pluto}
+% U. Bondhugula et al., ``A Practical Automatic Polyhedral Parallelizer and Locality Optimizer,'' in \textit{Proc. PLDI}, 2008.
+
+% \bibitem{verdoolaege2013ppcg}
+% S. Verdoolaege et al., ``Polyhedral Parallel Code Generation for CUDA,'' \textit{ACM TACO}, vol. 9, no. 4, 2013.
+
+% \bibitem{kennedy2001fusion}
+% K. Kennedy and K. S. McKinley, ``Maximizing Loop Parallelism and Improving Data Locality via Loop Fusion and Distribution,'' in \textit{Languages and Compilers for Parallel Computing}, Springer, 1993.
+
+% \bibitem{astitch2022}
+% Z. Zheng et al., ``AStitch: Enabling a New Multi-Dimensional Optimization Space for Memory-Intensive ML Training,'' in \textit{Proc. ASPLOS}, 2022.
+
+% \bibitem{rammer2020}
+% L. Ma et al., ``Rammer: Enabling Holistic Deep Learning Compiler Optimizations with rTasks,'' in \textit{Proc. OSDI}, 2020.
+
+% \end{thebibliography}
+
+\end{multicols}
+\end{document}
